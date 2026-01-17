@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, Component, ErrorInfo } from 'react';
 import { createRoot } from 'react-dom/client';
 import { 
   Play, 
@@ -13,7 +13,8 @@ import {
   Activity,
   UploadCloud,
   FileVideo,
-  ClipboardList
+  ClipboardList,
+  RefreshCw
 } from 'lucide-react';
 import { 
   collection, 
@@ -29,7 +30,8 @@ import {
   uploadBytesResumable, 
   getDownloadURL 
 } from 'firebase/storage';
-import { db, storage } from './firebase';
+import { logEvent } from 'firebase/analytics';
+import { db, storage, analytics } from './firebase';
 
 // --- Types ---
 interface TestRecord {
@@ -50,6 +52,54 @@ interface ModelPlan {
   templatesCreated: boolean;
   trainingDone: boolean;
   timestamp: Timestamp;
+}
+
+// --- Error Boundary ---
+class ErrorBoundary extends Component<{ children: React.ReactNode }, { hasError: boolean, error: Error | null }> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, error: null };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    console.error("Uncaught error:", error, errorInfo);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
+          <div className="bg-white p-6 rounded-xl shadow-lg border border-red-100 max-w-md w-full text-center space-y-4">
+            <div className="mx-auto w-12 h-12 bg-red-100 rounded-full flex items-center justify-center">
+              <AlertTriangle className="w-6 h-6 text-red-600" />
+            </div>
+            <h2 className="text-lg font-bold text-slate-800">Ops! Algo deu errado.</h2>
+            <p className="text-sm text-slate-500">
+              Ocorreu um erro inesperado na aplicação. Tente recarregar a página.
+            </p>
+            {this.state.error && (
+              <pre className="text-xs bg-slate-100 p-2 rounded text-left overflow-auto max-h-32 text-slate-600">
+                {this.state.error.message}
+              </pre>
+            )}
+            <button
+              onClick={() => window.location.reload()}
+              className="w-full bg-slate-900 text-white py-2 rounded-lg font-medium hover:bg-slate-800 transition-colors flex items-center justify-center gap-2"
+            >
+              <RefreshCw className="w-4 h-4" />
+              Recarregar Aplicação
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return this.props.children;
+  }
 }
 
 // --- Components ---
@@ -126,15 +176,21 @@ const ProductionModule = () => {
 
   // Fetch Real-time Data
   useEffect(() => {
-    const q = query(collection(db, "production_tests"), orderBy("timestamp", "desc"));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const data = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      })) as TestRecord[];
-      setRecords(data);
-    });
-    return () => unsubscribe();
+    try {
+      const q = query(collection(db, "production_tests"), orderBy("timestamp", "desc"));
+      const unsubscribe = onSnapshot(q, (snapshot) => {
+        const data = snapshot.docs.map(doc => ({
+          id: doc.id,
+          ...doc.data()
+        })) as TestRecord[];
+        setRecords(data);
+      }, (error) => {
+        console.error("Error fetching records:", error);
+      });
+      return () => unsubscribe();
+    } catch (err) {
+      console.error("Error setting up listener:", err);
+    }
   }, []);
 
   // Timer Logic
@@ -203,6 +259,15 @@ const ProductionModule = () => {
         timestamp: serverTimestamp()
       });
 
+      // Track Event
+      if (analytics) {
+        logEvent(analytics, 'production_test_recorded', {
+          operator,
+          has_video: !!downloadURL,
+          has_improvement: !!improvement
+        });
+      }
+
       // 3. Reset Form
       setTime(0);
       setOpCode('');
@@ -215,7 +280,7 @@ const ProductionModule = () => {
 
     } catch (error) {
       console.error("Error adding document: ", error);
-      alert("Erro ao salvar dados.");
+      alert("Erro ao salvar dados. Verifique sua conexão.");
     } finally {
       setIsUploading(false);
     }
@@ -364,7 +429,9 @@ const ProductionModule = () => {
                 <div className="text-right">
                   <span className="block font-mono font-bold text-lg text-slate-700">{formatTime(rec.cycleTime)}</span>
                   <span className="text-[10px] text-slate-400">
-                     {rec.timestamp?.seconds ? new Date(rec.timestamp.seconds * 1000).toLocaleTimeString() : '...'}
+                     {rec.timestamp && typeof rec.timestamp.seconds === 'number'
+                        ? new Date(rec.timestamp.seconds * 1000).toLocaleTimeString()
+                        : 'Sincronizando...'}
                   </span>
                 </div>
               </div>
@@ -415,12 +482,18 @@ const PlanningModule = () => {
   const [plans, setPlans] = useState<ModelPlan[]>([]);
 
   useEffect(() => {
-    const q = query(collection(db, "model_plans"), orderBy("timestamp", "desc"));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as ModelPlan[];
-      setPlans(data);
-    });
-    return () => unsubscribe();
+    try {
+      const q = query(collection(db, "model_plans"), orderBy("timestamp", "desc"));
+      const unsubscribe = onSnapshot(q, (snapshot) => {
+        const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as ModelPlan[];
+        setPlans(data);
+      }, (error) => {
+        console.error("Error fetching plans:", error);
+      });
+      return () => unsubscribe();
+    } catch (err) {
+      console.error("Error setting up plan listener:", err);
+    }
   }, []);
 
   const handleSavePlan = async () => {
@@ -432,9 +505,15 @@ const PlanningModule = () => {
         ...checklist,
         timestamp: serverTimestamp()
       });
+
+      if (analytics) {
+        logEvent(analytics, 'plan_created', { model: modelName });
+      }
+
       setModelName('');
       setChecklist({ toolsReady: false, templatesCreated: false, trainingDone: false });
     } catch (e) {
+      console.error(e);
       alert("Erro ao salvar plano");
     }
   };
@@ -511,7 +590,9 @@ const PlanningModule = () => {
             </div>
             <div className="mt-3 pt-3 border-t border-slate-100 text-right">
               <span className="text-[10px] text-slate-400">
-                Criado em: {plan.timestamp?.seconds ? new Date(plan.timestamp.seconds * 1000).toLocaleDateString() : '...'}
+                Criado em: {plan.timestamp && typeof plan.timestamp.seconds === 'number'
+                  ? new Date(plan.timestamp.seconds * 1000).toLocaleDateString()
+                  : 'Sincronizando...'}
               </span>
             </div>
           </div>
@@ -533,4 +614,10 @@ const StatusRow = ({ label, active }: { label: string, active: boolean }) => (
 );
 
 const root = createRoot(document.getElementById('root')!);
-root.render(<App />);
+root.render(
+  <React.StrictMode>
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
+  </React.StrictMode>
+);
